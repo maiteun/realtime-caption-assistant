@@ -1,0 +1,253 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  html,body{ margin:0; padding:0; background:transparent!important; }
+  body{ font-family:"Malgun Gothic","NanumGothic",sans-serif; }
+
+  /* 오버레이 전체 위치 (아래 중앙) */
+  #wrap{
+    position:fixed;
+    left:5vw;
+    right:5vw;
+    bottom:7vh;
+    background:rgba(0,0,0,0);
+    pointer-events:none;
+    text-align:center;
+  }
+
+  /* 자막 전체 박스 (위줄 / 아래줄) */
+  #line{
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    gap:4px;
+  }
+
+  .sent{
+    display:block;
+    padding:10px 16px;
+    backdrop-filter: blur(4px);
+    border-radius:14px;
+    max-width:90vw;
+  }
+
+  /* 현재 문장 (아래줄) */
+  .sent.cur{
+    background:rgba(0,0,0,0.55);
+  }
+
+  /* 바로 이전 문장 (위줄) */
+  .sent.prev{
+    background:rgba(0,0,0,0.3);
+  }
+
+  /* 단어 스타일 (폰트 크게) */
+  .w{
+    font-size:40px;      /* ← 필요하면 44, 48 이런 식으로 더 키워도 됨 */
+    line-height:1.2;
+    margin-right:6px;
+    white-space:pre-wrap;
+  }
+  .w.low{  color:#FFC107; font-weight:500; }
+  .w.mid{  color:#1565c0; font-weight:700; }
+  .w.high{ color:#d32f2f; font-weight:800; text-decoration:underline; }
+
+  /* 강조 안 된 단어도 잘 보이게 */
+  .w.none{
+    color:#f0f0f0;
+    opacity:0.95;
+    font-weight:400;
+  }
+
+  #dbg{
+    position:fixed;
+    left:8px;
+    bottom:8px;
+    font:12px/1.2 monospace;
+    color:#9ec;
+    opacity:.8;
+  }
+</style>
+
+<div id="wrap"><div id="line"></div></div>
+<div id="dbg">init…</div>
+
+<script>
+(() => {
+  const ABS = (p) => "http://127.0.0.1:8765" + p;
+
+  let lowQ = 0.70,
+      highQ = 0.92,
+      lowFloor = 0.50;
+  let words = [],
+      lastRender = 0,
+      lastChange = Date.now();
+
+  /* 최근 몇 개 문장까지 보여줄지 (위+아래 2줄) */
+  const MAX_SENTENCES = 2;
+  const POLL_MS = 120;          // 폴링 간격 조금 줄여서 더 실시간 느낌
+  const STALL_RELOAD_MS = 5000;
+
+  const $line = () => document.getElementById("line");
+  const $dbg  = () => document.getElementById("dbg");
+
+  function cls(e){
+    if (e >= highQ)    return "high";
+    if (e >= lowQ)     return "mid";
+    if (e >= lowFloor) return "low";
+    return "none";
+  }
+
+  /* 단어 배열을 (완성된 문장들, 진행중 문장)으로 분리 */
+  function splitSentences(ws){
+    const sentences = [];
+    let cur = [];
+    for (let i = 0; i < ws.length; i++){
+      const w = ws[i];
+      cur.push(w);
+
+      const text = String(w.word || "").trim();
+      if (text.length > 0){
+        const last = text[text.length - 1];
+        if (last === '.' || last === '!' || last === '?'){
+          // 마침표 / 물음표 / 느낌표 나오면 문장 하나 확정
+          sentences.push(cur);
+          cur = [];
+        }
+      }
+    }
+    // cur 에 남아 있는 건 아직 끝나지 않은 진행중 문장
+    return { sentences, cur };
+  }
+
+  function render(){
+    const { sentences, cur } = splitSentences(words);
+
+    const blocks = [];
+    const n = sentences.length;
+
+    const last = n > 0 ? sentences[n - 1] : null;
+    const prev = n > 1 ? sentences[n - 2] : null;
+
+    // 위줄: 바로 이전 완성 문장 (있으면)
+    if (prev){
+      blocks.push({ cls: "prev", sent: prev });
+    }
+
+    // 아래줄: 진행중 문장 있으면 그걸, 아니면 마지막 완성 문장
+    if (cur && cur.length > 0){
+      blocks.push({ cls: "cur", sent: cur });
+    } else if (last){
+      blocks.push({ cls: "cur", sent: last });
+    }
+
+    const html = blocks.map(({cls: sentCls, sent}) => {
+      const inner = sent.map((w) => {
+        const e   = Number(w.emphasis || 0);
+        const tip = isFinite(e) ? e.toFixed(2) : "";
+        const t   = String(w.word || "")
+                      .replace(/</g, "&lt;")
+                      .replace(/>/g, "&gt;");
+        return '<span class="w ' + cls(e) + '" title="' + tip + '">' + t + '</span>';
+      }).join(" ");
+      return '<div class="sent ' + sentCls + '">' + inner + '</div>';
+    }).join("");
+
+    $line().innerHTML = html;
+    lastRender = Date.now();
+    $dbg().textContent =
+      "updated " + new Date(lastChange).toLocaleTimeString() +
+      " / words=" + words.length;
+  }
+
+  function apply(data){
+    if (typeof data.threshold === "number") {
+      lowFloor = data.threshold;
+    }
+    if (Array.isArray(data.words) && data.words.length >= words.length) {
+      words = data.words;
+      lastChange = Date.now();
+      render();   // 단어 들어올 때마다 바로바로 다시 그림 → 최대한 실시간
+    }
+  }
+
+  // --- 폴링 ---
+  let pollTimer = null;
+  async function pollOnce(){
+    try {
+      const r = await fetch(ABS("/overlay.json?ts=" + Date.now()), {
+        cache: "no-store"
+      });
+      if (r.ok) {
+        const data = await r.json();
+        apply(data);
+      }
+    } catch (e) {
+      // 네트워크 에러는 조용히 무시
+    }
+  }
+
+  function startPoll(){
+    stopPoll();
+    pollTimer = setInterval(pollOnce, POLL_MS);
+  }
+
+  function stopPoll(){
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  // --- SSE 우선 ---
+  let es = null;
+  function startSSE(){
+    try {
+      es = new EventSource(ABS("/stream"));
+      es.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          apply(data);
+        } catch (e) {
+          // JSON parse 에러 무시
+        }
+      };
+      es.onerror = () => {
+        stopSSE();
+        startPoll();
+      };
+    } catch (e) {
+      startPoll();
+    }
+  }
+
+  function stopSSE(){
+    if (es) {
+      es.close();
+      es = null;
+    }
+  }
+
+  // --- 워치독: 5초 이상 변화 없으면 전체 리로드 ---
+  setInterval(() => {
+    const now = Date.now();
+    if (now - lastChange > STALL_RELOAD_MS) {
+      location.replace(ABS("/?r=" + now));
+    }
+  }, 1000);
+
+  // --- 탭이 다시 보일 때 한 번 갱신 ---
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      pollOnce();
+    }
+  });
+
+  startSSE();
+  setTimeout(() => {
+    if (!words.length) {
+      pollOnce();
+    }
+  }, 400);
+})();
+</script>
